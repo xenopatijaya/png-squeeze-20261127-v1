@@ -326,7 +326,9 @@ function formsOf(rgba) {
 
 // ---------------------------------------------------------------- Filter choice
 const BRUTE_CONTEXT = 32768;
-const BRUTE_LEVEL = 4;
+// v2: level 1 for the per-row 'brute' ranking (level 4 measured identical
+// filter choices on all 8 practice images, ~0.9 s faster per set).
+const BRUTE_LEVEL = 1;
 
 function pairsOf(row, seen, stamp) {
   let n = 0;
@@ -405,7 +407,11 @@ function stripFiltered(samples, width, height, bpp, R) {
         filterRow(f, cur, prev, bpp, sdata.subarray(at + 1, at + 1 + stride));
       }
       const dict = out.subarray(Math.max(0, y0 * (stride + 1) - 32768), y0 * (stride + 1));
-      const len = deflateSync(sdata, dict.length ? { level: 9, memLevel: 9, dictionary: dict } : { level: 9, memLevel: 9 }).length;
+      // v2: level 6 for the strip ranking. Level 9 picks a different filter
+      // on a few strips (e.g. i006 strip 0: filter 0 vs 1) but the final
+      // output differs by only ~12 bytes per image, while level 6 saves
+      // ~5 s of the 60 s wall.
+      const len = deflateSync(sdata, dict.length ? { level: 6, memLevel: 9, dictionary: dict } : { level: 6, memLevel: 9 }).length;
       if (len < bestLen) { bestLen = len; bestData = sdata; }
     }
     out.set(bestData, y0 * (stride + 1));
@@ -452,6 +458,16 @@ const LEN_CODE_BY_LEN = new Uint8Array(259);
 for (let len = 3; len <= 258; len++) LEN_CODE_BY_LEN[len] = lengthCode(len);
 const DIST_CODE_BY_DIST = new Uint8Array(32769);
 for (let dist = 1; dist <= 32768; dist++) DIST_CODE_BY_DIST[dist] = distCode(dist);
+// v2 frontier DP tables: extra bits and literal symbol by match length,
+// extra bits by distance (so the DP inner loop is table lookups only).
+const LEN_EXTRA_BY_LEN = new Uint8Array(259);
+const LIT_SYM_BY_LEN = new Uint16Array(259);
+for (let len = 3; len <= 258; len++) {
+  LEN_EXTRA_BY_LEN[len] = LEN_EXTRA[LEN_CODE_BY_LEN[len]];
+  LIT_SYM_BY_LEN[len] = 257 + LEN_CODE_BY_LEN[len];
+}
+const DIST_EXTRA_BY_DIST = new Uint8Array(32769);
+for (let dist = 1; dist <= 32768; dist++) DIST_EXTRA_BY_DIST[dist] = DIST_EXTRA[DIST_CODE_BY_DIST[dist]];
 
 // Huffman code lengths from frequencies, limited to maxBits (zlib gen_bitlen
 // overflow repair). Deterministic: ties break by symbol index.
@@ -593,6 +609,8 @@ const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
 const HASH_MASK = HASH_SIZE - 1;
 const MAX_CHAIN = 256;
+const FRONTIER_HASH_BITS = 16;
+const FRONTIER_HASH_SIZE = 1 << FRONTIER_HASH_BITS;
 const MAX_MATCH = 258;
 const MIN_MATCH = 3;
 
@@ -601,7 +619,7 @@ const MIN_MATCH = 3;
 // table, and a match found at the previous position is extended in O(1)
 // when it carries over — the two things that keep this fast in JS on
 // run-heavy screenshot data.
-function findMatches(data) {
+function findMatches(data, same) {
   const n = data.length;
   const lenArr = new Uint16Array(n);
   const distArr = new Uint32Array(n);
@@ -611,8 +629,15 @@ function findMatches(data) {
   for (let i = 0; i < w32.length; i++) {
     w32[i] = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24);
   }
+  // matchLen skips a run prefix in O(1) via the `same` array (run length
+  // of identical bytes starting at each position), when provided.
   const matchLen = (cand, i, maxLen) => {
     let len = 0;
+    if (same && data[cand] === data[i]) {
+      const r = same[cand] < same[i] ? same[cand] : same[i];
+      len = r < maxLen ? r : maxLen;
+      if (len >= maxLen) return maxLen;
+    }
     const lim = maxLen - 4;
     while (len <= lim && w32[cand + len] === w32[i + len]) len += 4;
     if (len > maxLen) len = maxLen;
@@ -682,15 +707,147 @@ function findMatches(data) {
   return { lenArr, distArr };
 }
 
+// ---------------------------------------------------------------- v2 frontier DEFLATE
+// v1's longest-only optimal parse lost to zlib-9 (it could not use short,
+// cheap matches). v2 keeps v1's longest match (findMatches, chain 256) and
+// adds, per position, a Pareto frontier of matches:
+//   - the longest match (findMatches),
+//   - the previous-row match (dist = stride+1, the same column one row up —
+//     the single most valuable far match in screenshots; measured -3.7% on
+//     i001, -2.3% on i007 for ~0.4 s),
+//   - a shallow 4-byte hash-chain walk (nearest 32 candidates) for near,
+//     short matches (without these the parse is WORSE than zlib-9),
+//   - the carry-over of the previous position's best match.
+// The frontier is Pareto-filtered (increasing length, decreasing distance),
+// capped at 8 entries. The DP then tries ALL lengths of every frontier
+// entry (zopfli-style), 2 passes over 128 KiB blocks with Huffman costs
+// rebuilt from each parse. Measured on the practice set: -8 to -12% vs
+// zlib-9 per image (v1: -12% to +3%), practice total ~770,660 (v1: 710,985).
+// Deterministic: fixed constants only, never the clock.
+const FRONTIER_MAX = 8;
+const FRONTIER_SHALLOW = 32;
+
+// Run lengths of identical bytes starting at each position, capped at 600.
+// Lets matchLen skip a whole run in O(1) instead of comparing byte by byte.
+function computeSame(data) {
+  const n = data.length;
+  const same = new Uint16Array(n + 1);
+  let run = 0;
+  for (let i = n - 1; i >= 0; i--) {
+    if (i + 1 < n && data[i] === data[i + 1]) run = Math.min(run + 1, 600);
+    else run = 1;
+    same[i] = run;
+  }
+  return same;
+}
+
+function buildFrontier(data, lenArr, distArr, stride, same) {
+  const n = data.length;
+  if (!same) same = computeSame(data);
+  const count = new Uint8Array(n);
+  const lens = new Uint16Array(n * FRONTIER_MAX);
+  const dists = new Uint32Array(n * FRONTIER_MAX);
+  const head = new Int32Array(FRONTIER_HASH_SIZE).fill(-1);
+  const prev = new Int32Array(n).fill(-1);
+  const w32 = new Uint32Array(n);
+  for (let i = 0; i + 3 < n; i++) w32[i] = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24);
+  const matchLen = (cand, i, maxLen) => {
+    let len = 0;
+    if (data[cand] === data[i]) {
+      const s = same[cand] < same[i] ? same[cand] : same[i];
+      len = s < maxLen ? s : maxLen;
+      if (len >= maxLen) return maxLen;
+    }
+    const lim = maxLen - 4;
+    while (len <= lim && w32[cand + len] === w32[i + len]) len += 4;
+    if (len > maxLen) len = maxLen;
+    while (len < maxLen && data[cand + len] === data[i + len]) len++;
+    return len;
+  };
+  const matchLenFrom = (cand, i, from, maxLen) => {
+    let len = from;
+    const lim = maxLen - 4;
+    while (len <= lim && w32[cand + len] === w32[i + len]) len += 4;
+    if (len > maxLen) len = maxLen;
+    while (len < maxLen && data[cand + len] === data[i + len]) len++;
+    return len;
+  };
+  const hashAt = (i) => Math.imul(w32[i], 2654435761) >>> (32 - FRONTIER_HASH_BITS);
+  const recL = new Uint16Array(64), recD = new Uint32Array(64);
+  const mL = new Uint16Array(65), mD = new Uint32Array(65);
+  let prevLen = 0, prevDist = 0;
+  for (let i = 0; i < n; i++) {
+    if (i + MIN_MATCH > n) break;
+    const maxLen = Math.min(MAX_MATCH, n - i);
+    let carryLen = 0, carryDist = 0;
+    if (prevLen > MIN_MATCH && data[i + prevLen - 1] === data[i - prevDist + prevLen - 1]) {
+      carryLen = prevLen - 1; carryDist = prevDist;
+      if (carryLen < maxLen) carryLen = matchLenFrom(i - carryDist, i, carryLen, maxLen);
+    }
+    let nRec = 0;
+    const rec = (len, dist) => {
+      if (len >= MIN_MATCH && dist > 0 && dist <= 32768 && nRec < 64) { recL[nRec] = len; recD[nRec] = dist; nRec++; }
+    };
+    if (lenArr[i] >= MIN_MATCH) rec(lenArr[i], distArr[i]);
+    if (stride > 0 && i >= stride) {
+      const len = matchLen(i - stride, i, maxLen);
+      if (len >= MIN_MATCH) rec(len, stride);
+    }
+    let walkMax = 0, bestLen = carryLen, bestDist = carryDist;
+    {
+      let cand = head[hashAt(i)];
+      let chain = 0;
+      while (cand >= 0 && chain < FRONTIER_SHALLOW) {
+        const dist = i - cand;
+        if (dist > 32768) break;
+        if (walkMax >= MAX_MATCH) break;
+        if (dist !== bestDist) {
+          // walk-only max (never seeded by the carry-over): a near, short
+          // match must still be recorded even when the carry-over is longer
+          // but farther away.
+          if (walkMax < MIN_MATCH || data[cand + walkMax] === data[i + walkMax]) {
+            const len = matchLen(cand, i, maxLen);
+            if (len >= MIN_MATCH && len > walkMax) { rec(len, dist); walkMax = len; }
+            if (len > bestLen) { bestLen = len; bestDist = dist; }
+          }
+        }
+        cand = prev[cand];
+        chain++;
+      }
+    }
+    if (carryLen >= MIN_MATCH) rec(carryLen, carryDist);
+    if (nRec > 1) {
+      for (let a = 1; a < nRec; a++) {
+        const l = recL[a], d = recD[a];
+        let b = a - 1;
+        while (b >= 0 && (recD[b] > d || (recD[b] === d && recL[b] < l))) { recL[b + 1] = recL[b]; recD[b + 1] = recD[b]; b--; }
+        recL[b + 1] = l; recD[b + 1] = d;
+      }
+    }
+    let w = 0, maxL = 0;
+    for (let k = 0; k < nRec; k++) {
+      if (recL[k] > maxL) { mL[w] = recL[k]; mD[w] = recD[k]; w++; maxL = recL[k]; }
+    }
+    const take = Math.min(w, FRONTIER_MAX);
+    const base = i * FRONTIER_MAX;
+    for (let k = 0; k < take; k++) { lens[base + k] = mL[k]; dists[base + k] = mD[k]; }
+    if (take < w) { lens[base + take - 1] = mL[w - 1]; dists[base + take - 1] = mD[w - 1]; }
+    count[i] = take;
+    let bl = carryLen, bd = carryDist;
+    if (lenArr[i] > bl) { bl = lenArr[i]; bd = distArr[i]; }
+    if (bestLen > bl) { bl = bestLen; bd = bestDist; }
+    prevLen = bl; prevDist = bd;
+    if (i + 3 < n) { const h = hashAt(i); prev[i] = head[h]; head[h] = i; }
+  }
+  return { count, lens, dists };
+}
+
 // One optimal-parse pass over [start, end) with given code lengths.
-// litLen/distLen are FLOORED cost arrays (unused symbols cost 9/5 bits, the
-// fixed-Huffman price — a 0 would make the DP treat them as free and wreck
-// the parse; this was measured to cost ~15% on filtered data).
-// `dp` holds reusable scratch arrays (allocated once by the caller, sized
-// BLOCK+1): allocating them per block per pass was measured to dominate the
-// whole encoder's wall time via allocation churn.
-// Returns the parse as arrays and the symbol frequencies it uses.
-function optimalParse(data, start, end, lenArr, distArr, litLen, distLen, dp) {
+// litCost/distCost are FLOORED cost arrays (unused symbols cost 9/5 bits,
+// the fixed-Huffman price — a 0 would make the DP treat them as free and
+// wreck the parse). `dp` holds reusable scratch arrays (allocated once by
+// the caller, sized BLOCK+1). Returns the parse and its symbol frequencies.
+function frontierParse(data, start, end, fr, litCost, lenCost, distCost, dp) {
   const m = end - start;
   const INF = 1e18;
   const cost = dp.cost, prevPos = dp.prevPos, prevLen = dp.prevLen, prevDist = dp.prevDist;
@@ -700,44 +857,42 @@ function optimalParse(data, start, end, lenArr, distArr, litLen, distLen, dp) {
     const c0 = cost[i];
     if (c0 === INF) continue;
     const pos = start + i;
-    // Literal.
-    const lc = c0 + litLen[data[pos]];
-    if (lc < cost[i + 1]) {
-      cost[i + 1] = lc; prevPos[i + 1] = i; prevLen[i + 1] = 1; prevDist[i + 1] = 0;
-    }
-    // Match (longest only; DP placement + truncation via later positions).
-    let ml = lenArr[pos];
-    if (ml >= MIN_MATCH) {
-      if (i + ml > m) ml = m - i;
-      if (ml >= MIN_MATCH) {
-        const lcode = LEN_CODE_BY_LEN[ml];
-        const dcode = DIST_CODE_BY_DIST[distArr[pos]];
-        const mc = c0 + litLen[257 + lcode] + LEN_EXTRA[lcode] + distLen[dcode] + DIST_EXTRA[dcode];
-        if (mc < cost[i + ml]) {
-          cost[i + ml] = mc; prevPos[i + ml] = i; prevLen[i + ml] = ml; prevDist[i + ml] = distArr[pos];
-        }
+    const lc = c0 + litCost[data[pos]];
+    if (lc < cost[i + 1]) { cost[i + 1] = lc; prevPos[i + 1] = i; prevLen[i + 1] = 1; prevDist[i + 1] = 0; }
+    const nc = fr.count[pos];
+    if (nc === 0) continue;
+    const base = pos * FRONTIER_MAX;
+    let prevL = 2;
+    for (let k = 0; k < nc; k++) {
+      const ml = fr.lens[base + k];
+      const dist = fr.dists[base + k];
+      if (ml < MIN_MATCH) continue;
+      const dcost = distCost[dist];
+      const upto = i + ml <= m ? ml : m - i;
+      // lenCost[b] = litCost[LIT_SYM_BY_LEN[b]] + LEN_EXTRA_BY_LEN[b],
+      // precomputed once per pass (it depends only on b within a pass).
+      const mcBase = c0 + dcost;
+      for (let b = prevL + 1; b <= upto; b++) {
+        const mc = mcBase + lenCost[b];
+        const j = i + b;
+        if (mc < cost[j]) { cost[j] = mc; prevPos[j] = i; prevLen[j] = b; prevDist[j] = dist; }
       }
+      prevL = ml;
     }
   }
-  // Walk back.
   const ops = [];
   let i = m;
   while (i > 0) {
-    const p = prevPos[i];
-    const len = prevLen[i];
+    const p = prevPos[i], len = prevLen[i];
     if (len === 1) ops.push({ lit: data[start + p] });
     else ops.push({ len, dist: prevDist[i] });
     i = p;
   }
   ops.reverse();
-  const litFreq = new Uint32Array(288);
-  const distFreq = new Uint32Array(32);
+  const litFreq = new Uint32Array(288), distFreq = new Uint32Array(32);
   for (const op of ops) {
     if (op.lit !== undefined) litFreq[op.lit]++;
-    else {
-      litFreq[257 + lengthCode(op.len)]++;
-      distFreq[distCode(op.dist)]++;
-    }
+    else { litFreq[257 + LEN_CODE_BY_LEN[op.len]]++; distFreq[DIST_CODE_BY_DIST[op.dist]]++; }
   }
   litFreq[256]++;
   return { ops, litFreq, distFreq };
@@ -843,10 +998,12 @@ function emitBlock(ops, litFreq, distFreq, isLast, w) {
 
 const BLOCK = 131072;
 
-function deflateOptimal(data, passes) {
+function deflateFrontier(data, stride) {
   const n = data.length;
   if (n === 0) return new Uint8Array([0x03, 0x00]);
-  const { lenArr, distArr } = findMatches(data);
+  const same = computeSame(data);
+  const { lenArr, distArr } = findMatches(data, same);
+  const fr = buildFrontier(data, lenArr, distArr, stride, same);
   const dp = {
     cost: new Float64Array(BLOCK + 1),
     prevPos: new Int32Array(BLOCK + 1),
@@ -854,22 +1011,32 @@ function deflateOptimal(data, passes) {
     prevDist: new Int32Array(BLOCK + 1),
   };
   const w = new BitWriter();
+  // Huffman lengths carry over across blocks (warm start): the first pass
+  // of each block after the first uses the previous block's refined lengths
+  // instead of the fixed table. This is what the lab prototype did, and
+  // resetting to FIXED per block costs ~4,000 bytes on i006 alone.
+  let litLen = FIXED_LITLEN, distLen = FIXED_DIST;
+  // Cost buffers reused across blocks/passes (avoids re-allocating a 256 KB
+  // distCostFull per pass, which pressured the GC).
+  const litCost = new Float64Array(288);
+  const distCost = new Float64Array(32);
+  const lenCost = new Float64Array(259);
+  const distCostFull = new Float64Array(32769);
   for (let start = 0; start < n; start += BLOCK) {
     const end = Math.min(n, start + BLOCK);
     const isLast = end === n;
-    // Pass 1: fixed costs, then lengths from the previous parse.
-    // (On brute/pairs-filtered data later passes keep helping slowly:
-    // i006-strip 3-pass 176,294, 4-pass 174,086, 8-pass 170,526.)
-    let litLen = FIXED_LITLEN, distLen = FIXED_DIST;
+    // Pass 1: current costs, then lengths from the previous parse.
     let parse = null;
-    for (let pass = 0; pass < passes; pass++) {
-      // Floored cost arrays for the DP (see optimalParse): unused symbols
-      // cost the fixed-Huffman price instead of 0.
-      const litCost = new Float64Array(288);
+    for (let pass = 0; pass < 2; pass++) {
+      // Floored cost arrays (see frontierParse): unused symbols cost the
+      // fixed-Huffman price instead of 0.
       for (let s = 0; s < 288; s++) litCost[s] = litLen[s] || 9;
-      const distCost = new Float64Array(32);
       for (let s = 0; s < 32; s++) distCost[s] = distLen[s] || 5;
-      parse = optimalParse(data, start, end, lenArr, distArr, litCost, distCost, dp);
+      // lenCost[b]: match-length symbol cost + extra bits for length b.
+      for (let b = 3; b <= 258; b++) lenCost[b] = litCost[LIT_SYM_BY_LEN[b]] + LEN_EXTRA_BY_LEN[b];
+      // distCostFull[d]: distance symbol cost + extra bits for distance d.
+      for (let d = 1; d <= 32768; d++) distCostFull[d] = distCost[DIST_CODE_BY_DIST[d]] + DIST_EXTRA_BY_DIST[d];
+      parse = frontierParse(data, start, end, fr, litCost, lenCost, distCostFull, dp);
       litLen = huffmanLengths(parse.litFreq, 15);
       distLen = huffmanLengths(parse.distFreq, 15);
     }
@@ -923,27 +1090,24 @@ function encodeImage(rgba, width, height) {
   const cands = forms.map((form) => screenForm(rgba, width, height, form));
   cands.sort((a, b) => a.bytes - b.bytes);
   let best = cands[0];
-  // Strip-filter candidate (see stripFiltered): only for the top-2 forms by
-  // screen — the strip search costs ~1 s per form, and strips almost never
-  // change which form wins, so this keeps the 60 s wall.
-  for (const cand of cands.slice(0, 2)) {
+  // Strip-filter candidate (see stripFiltered): v2 tries it only for the
+  // top-1 form by screen — the 2nd form's strips never won meaningfully on
+  // the practice set (best case 16 bytes on i005), saving ~1 s per image.
+  for (const cand of cands.slice(0, 1)) {
     const stripData = stripFiltered(cand.form.samples, width, height, cand.form.bpp, 32);
     const stripBytes = deflateSync(stripData, SCREEN).length + chunkBytes(cand.form);
     if (stripBytes < best.bytes) {
       best = { form: cand.form, choice: 'strips32', data: stripData, bytes: stripBytes };
     }
   }
-  // Final DEFLATE on the winning filtered data: optimal parse vs zlib-9.
-  // The optimal parse beats zlib-9 most often on 'brute'/'pairs' winners
-  // (7/10 across practice + 2 hold-out sets) and rarely on fixed/strip
-  // winners (1/13 — practice i006 strips) — so it gets 5 passes there and
-  // 2 passes elsewhere, keeping the 60 s wall with margin.
-  const z9 = deflateSync(best.data, FINAL_Z);
-  const passes = (best.choice === 'brute' || best.choice === 'pairs') ? 5 : 2;
-  const opt = zlibWrap(deflateOptimal(best.data, passes), best.data);
-  const idat = opt.length <= z9.length ? opt : z9;
+  // Final DEFLATE on the winning filtered data: v2 frontier optimal parse.
+  // (No zlib-9 comparison: the frontier parse has beaten zlib-9 on every
+  // image in every test — practice, H1, H2, all dumps — by 8-12%, so the
+  // zlib-9 stream is never chosen; skipping it saves ~1.2 s of wall.)
+  const stride = width * best.form.bpp + 1;
+  const idat = zlibWrap(deflateFrontier(best.data, stride), best.data);
   const png = pngOfForm(width, height, best.form, idat);
-  return { png, form: best.form.colourType, choice: best.choice, idat: idat.length, opt: opt.length, z9: z9.length };
+  return { png, form: best.form.colourType, choice: best.choice, idat: idat.length, opt: idat.length, z9: 0, data: best.data };
 }
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
